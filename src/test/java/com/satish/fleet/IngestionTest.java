@@ -6,6 +6,7 @@ import com.satish.fleet.model.TelemetryEvent;
 import com.satish.fleet.telemetry.InMemoryBroker;
 import com.satish.fleet.telemetry.IngestionService;
 import com.satish.fleet.telemetry.MessageBroker;
+import com.satish.fleet.telemetry.InMemoryTelemetryStore;
 import com.satish.fleet.telemetry.TelemetryStore;
 import org.junit.jupiter.api.Test;
 
@@ -30,7 +31,7 @@ class IngestionTest {
 
     @Test
     void duplicateRetriesAreDropped() {
-        TelemetryStore store = new TelemetryStore();
+        TelemetryStore store = new InMemoryTelemetryStore();
         IngestionService service = newService(store, new InMemoryBroker());
         TelemetryEvent e = event("dev-1", 0, T0);
         IngestionService.IngestResult first = service.ingestBatch(List.of(e, event("dev-1", 1, T0.plusSeconds(30))));
@@ -46,7 +47,7 @@ class IngestionTest {
 
     @Test
     void sameSequenceDifferentTimestampIsNotADuplicate() {
-        TelemetryStore store = new TelemetryStore();
+        TelemetryStore store = new InMemoryTelemetryStore();
         IngestionService service = newService(store, new InMemoryBroker());
         service.ingestBatch(List.of(event("dev-1", 0, T0), event("dev-1", 0, T0.plusSeconds(30))));
         assertEquals(2, store.count());
@@ -54,7 +55,7 @@ class IngestionTest {
 
     @Test
     void brokerPipelineDeliversPublishedEvents() {
-        TelemetryStore store = new TelemetryStore();
+        TelemetryStore store = new InMemoryTelemetryStore();
         InMemoryBroker broker = new InMemoryBroker();
         IngestionService service = newService(store, broker);
         for (int i = 0; i < 25; i++) {
@@ -72,7 +73,7 @@ class IngestionTest {
 
     @Test
     void timeRangeQueryFiltersCorrectly() {
-        TelemetryStore store = new TelemetryStore();
+        TelemetryStore store = new InMemoryTelemetryStore();
         IngestionService service = newService(store, new InMemoryBroker());
         List<TelemetryEvent> batch = new ArrayList<>();
         for (int i = 0; i < 10; i++) {

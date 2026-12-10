@@ -1,5 +1,6 @@
 package com.satish.fleet.registry;
 
+import com.satish.fleet.cache.Cache;
 import com.satish.fleet.cache.TtlCache;
 import com.satish.fleet.model.Device;
 
@@ -16,13 +17,13 @@ import java.util.Optional;
 public final class DeviceService {
 
     private final DeviceRepository repository;
-    private final TtlCache<String, Device> cache;
+    private final Cache<String, Device> cache;
 
     public DeviceService(DeviceRepository repository) {
         this(repository, new TtlCache<>(Duration.ofSeconds(30)));
     }
 
-    public DeviceService(DeviceRepository repository, TtlCache<String, Device> cache) {
+    public DeviceService(DeviceRepository repository, Cache<String, Device> cache) {
         this.repository = repository;
         this.cache = cache;
     }
@@ -69,7 +70,7 @@ public final class DeviceService {
         return repository.count();
     }
 
-    public TtlCache<String, Device> cache() {
+    public Cache<String, Device> cache() {
         return cache;
     }
 }

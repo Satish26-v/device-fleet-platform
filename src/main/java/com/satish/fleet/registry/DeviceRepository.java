@@ -6,10 +6,10 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * Persistence port for the device registry. The shape mirrors a relational
- * (PostgreSQL-style) repository: keyed CRUD by deviceId. The production
- * adapter would be JDBC against PostgreSQL; tests and local runs use the
- * in-memory implementation.
+ * Persistence port for the device registry: keyed CRUD by deviceId.
+ * Implementations: {@link PostgresDeviceRepository} (JDBC against
+ * PostgreSQL) and {@link InMemoryDeviceRepository} (the zero-setup
+ * default for tests and local runs).
  */
 public interface DeviceRepository {
     Device save(Device device);

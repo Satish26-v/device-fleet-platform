@@ -1,7 +1,8 @@
-# App plus the backing services the production adapters would use.
-# The shipped implementations are in-memory behind the repository / cache /
-# broker interfaces; postgres and redis are here so the JDBC and Redis
-# adapters can be developed against real services.
+# Full stack with the real adapters: the app runs against PostgreSQL
+# (JDBC) and Redis (Jedis), selected via FLEET_STORE / FLEET_CACHE.
+# The telemetry broker remains the in-memory implementation.
+# For a zero-setup run without any services, just run the jar directly —
+# in-memory adapters are the application default.
 services:
   app:
     build: .
@@ -10,13 +11,17 @@ services:
     environment:
       PORT: "8080"
       FLEET_API_TOKEN: "dev-token"
-      # Consumed by the (future) production adapters:
+      FLEET_STORE: "postgres"
+      FLEET_CACHE: "redis"
       DATABASE_URL: "jdbc:postgresql://postgres:5432/fleet"
+      DATABASE_USER: "fleet"
+      DATABASE_PASSWORD: "fleet-dev-password"
       REDIS_URL: "redis://redis:6379"
-      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
     depends_on:
-      - postgres
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
   postgres:
     image: postgres:16
     environment:
@@ -27,9 +32,19 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fleet -d fleet"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
   redis:
     image: redis:7
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 volumes:
   pgdata:

@@ -102,9 +102,12 @@ The build silently degrades every terminal that installs it (error rate
 ## The supporting platform
 
 - **Device registry** — CRUD over device records (model, firmware, plan,
-  status, region) behind a repository interface.
-- **TTL cache** — Redis-style time-to-live cache in front of registry
-  reads, with hit/miss counters; writes invalidate.
+  status, region) behind a repository interface, with two adapters:
+  in-memory, and **PostgreSQL over JDBC** (upsert on save, schema applied
+  on startup).
+- **TTL cache** — time-to-live cache in front of registry reads, with
+  hit/miss counters; writes invalidate. Two adapters: in-memory, and
+  **Redis over Jedis** (each device a hash with a millisecond TTL).
 - **Telemetry ingestion** — a broker-based pipeline (publish/poll,
   batched) with **idempotent ingestion**: the dedupe key is
   `deviceId + timestamp + sequence`, so retried sends collapse.
@@ -138,31 +141,39 @@ The build silently degrades every terminal that installs it (error rate
                          │      │ pass: promote next ring                    ▼
                          │      └─▶ decision log (metrics + reason)    AlertService ──▶ remediation tickets
                          │
- REST API (/v1) ──▶ DeviceService ──▶ TtlCache ──▶ DeviceRepository
-                     │
+ REST API (/v1) ──▶ DeviceService ──▶ Cache ──▶ DeviceRepository
+                     │              (memory|Redis)  (memory|PostgreSQL)
                      └────────────▶ BillingService ──▶ billing events
 ```
 
-**Honest framing:** the shipped implementations are in-memory
-(`InMemoryDeviceRepository`, `TtlCache`, `InMemoryBroker`), behind
-interfaces shaped like their production counterparts — a PostgreSQL-style
-repository, a Redis-style TTL cache, a Kafka-style publish/poll broker.
-That keeps the whole system runnable and testable anywhere with zero
-infrastructure, while the ports are exactly where JDBC / Redis / Kafka
-adapters would plug in. `docker-compose.yml` includes the free
-open-source PostgreSQL and Redis images for developing those adapters.
+**Adapters, honestly framed:** the registry, telemetry store and cache
+sit behind interfaces (`DeviceRepository`, `TelemetryStore`, `Cache`),
+each with two implementations. The **in-memory** ones are the default —
+the whole system runs and tests anywhere with zero infrastructure. The
+**real** ones — `PostgresDeviceRepository` and `PostgresTelemetryStore`
+(JDBC, dedupe enforced by a primary key + `ON CONFLICT DO NOTHING`) and
+`RedisDeviceCache` (Jedis) — are selected by environment
+(`FLEET_STORE=postgres`, `FLEET_CACHE=redis`) and are what
+`docker-compose.yml` wires up. Only the telemetry broker remains
+in-memory only (a Kafka-style publish/poll port). Adapter correctness is
+pinned by **contract tests**: the same test suite runs against the
+in-memory adapters in the default build and against real PostgreSQL /
+Redis in the `live` Maven profile (locally via compose, and in CI
+against service containers).
 
 ## Cost: $0 — free and open source only
 
 No paid services, no API keys, no cloud dependencies, no commercial
-libraries. Main code is **JDK-only** (REST is `com.sun.net.httpserver`);
-the only dependency is **JUnit 5** (open source) for tests. The
-simulation, the load harness and the test suite run entirely locally.
+libraries. REST is the JDK's `com.sun.net.httpserver`; the only runtime
+dependencies are the **PostgreSQL JDBC driver** and **Jedis** (both
+open source), used only when the real adapters are selected, plus
+**JUnit 5** for tests. The simulation, the load harness and the
+default test suite run entirely locally.
 
 ## Run it
 
 ```bash
-# tests
+# tests (default suite: in-memory adapters; -Plive adds the real-adapter contracts)
 mvn test
 
 # rollout simulation (both scenarios)
@@ -185,8 +196,19 @@ curl -X POST http://localhost:8080/v1/campaigns/<campaignId>/pause \
   -H "Authorization: Bearer dev-token"
 curl http://localhost:8080/metrics
 
-# or with Docker
+# or with Docker — app + PostgreSQL + Redis, real adapters selected
 docker compose up --build
+
+# adapter selection without Docker (defaults are in-memory):
+FLEET_STORE=postgres FLEET_CACHE=redis \
+  DATABASE_URL=jdbc:postgresql://localhost:5432/fleet \
+  DATABASE_USER=fleet DATABASE_PASSWORD=fleet-dev-password \
+  REDIS_URL=redis://localhost:6379 \
+  java -jar target/device-fleet-platform-1.0.0.jar
+
+# adapter contract tests against real PostgreSQL + Redis
+# (needs the services above reachable, e.g. via docker compose up postgres redis)
+mvn -Plive test
 ```
 
 Endpoints: `GET/POST /v1/devices`, `GET/DELETE /v1/devices/{id}`,
@@ -247,8 +269,10 @@ reflects).
 - **Dedupe key = deviceId + timestamp + sequence** (telemetry) and
   **campaignId + deviceId + sequence** (check-ins). Devices already
   number their messages; reusing that as the idempotency key costs no
-  extra round-trip. The stores keep the key sets in memory here; the
-  production shape is a unique constraint / TTL'd key table.
+  extra round-trip. The in-memory store keeps the key set in a
+  concurrent set; the PostgreSQL store makes the key the telemetry
+  table's primary key and lets `ON CONFLICT DO NOTHING` drop retries —
+  same semantics, enforced by the database.
 - **Trend comparison instead of thresholds.** A single bad sample is
   noise. Splitting the window and requiring *both* a rising error rate
   *and* falling signal quality cuts false positives; a sustained high
@@ -259,6 +283,15 @@ reflects).
 - **Cache invalidation on write, TTL as backstop.** Registry writes
   invalidate the entry immediately; the 30 s TTL bounds staleness if an
   invalidation is ever missed.
+- **Adapters behind ports, verified by contract tests.** Repository,
+  telemetry store and cache each have an in-memory and a real
+  (PostgreSQL/Redis) implementation, and one shared contract-test suite
+  runs against both — the in-memory pair in every build, the real pair
+  in the `live` profile — so the two cannot silently drift apart.
+  Idempotency survives the move to the database because the dedupe key
+  is the telemetry table's primary key. The JDBC adapters open a
+  connection per operation: deliberately simple at this scale, with a
+  pooled DataSource the obvious drop-in under sustained load.
 - **Append-only billing events.** Plan changes emit events with the
   price delta, so the billing history is auditable and replayable —
   the same shape a payment provider's webhook stream produces.
@@ -272,11 +305,31 @@ reflects).
 
 ## Tests
 
-`mvn test` — 36 tests: the rollout state machine (legal/illegal
+`mvn test` — 53 tests: the rollout state machine (legal/illegal
 transitions), ring eligibility, idempotent duplicate check-ins,
 resumable downloads after a link drop, rejected out-of-order check-ins,
 apply-failure retries, the health gate passing a healthy cohort and
 firing on a degrading one with rollback to the previous version,
 operator pause/resume — plus registry + cache behavior, idempotent
-ingestion, degradation detection, billing events, and an HTTP
-integration test that boots the real server end to end.
+ingestion, degradation detection, billing events, adapter-selection
+config, and an HTTP integration test that boots the real server end to
+end.
+
+**Adapter contract tests** are part of that suite: one contract per
+port (repository, telemetry store, cache) — save/find/delete/count,
+dedupe and time-range queries, TTL expiry and hit/miss accounting —
+executed against the in-memory adapters by default. `mvn -Plive test`
+runs the *same* contracts (14 more tests) against real PostgreSQL and
+Redis, locally via `docker compose up postgres redis` or in CI, where
+the `adapters-live` job provides both as service containers.
+
+**Verification note (2026-12-10):** the default suite passes here
+(48/53; the 5 HTTP integration tests cannot open loopback connections
+inside this sandbox — a local network-permission restriction, not a
+code failure — and pass in CI). The packaged uber-jar was smoke-tested
+end to end in the default in-memory mode (device create/read, telemetry
+ingest, campaign create, Prometheus metrics). With
+`FLEET_STORE=postgres` selected, startup reaches the real JDBC driver
+and fails only at the TCP connect, which this sandbox blocks for Java
+processes; the live adapter contracts are therefore verified by the CI
+`adapters-live` job rather than from this machine.

@@ -9,6 +9,7 @@ import com.satish.fleet.registry.InMemoryDeviceRepository;
 import com.satish.fleet.rollout.RolloutEngine;
 import com.satish.fleet.telemetry.InMemoryBroker;
 import com.satish.fleet.telemetry.IngestionService;
+import com.satish.fleet.telemetry.InMemoryTelemetryStore;
 import com.satish.fleet.telemetry.TelemetryStore;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -32,7 +33,7 @@ class HttpIntegrationTest {
     @BeforeAll
     static void startServer() throws Exception {
         DeviceService deviceService = new DeviceService(new InMemoryDeviceRepository());
-        TelemetryStore store = new TelemetryStore();
+        TelemetryStore store = new InMemoryTelemetryStore();
         AlertService alertService = new AlertService();
         IngestionService ingestion = new IngestionService(
                 new InMemoryBroker(), store, new DegradationDetector(), alertService);

@@ -11,6 +11,7 @@ import com.satish.fleet.telemetry.InMemoryBroker;
 import com.satish.fleet.telemetry.IngestionService;
 import com.satish.fleet.telemetry.LatencyStats;
 import com.satish.fleet.telemetry.MessageBroker;
+import com.satish.fleet.telemetry.InMemoryTelemetryStore;
 import com.satish.fleet.telemetry.TelemetryStore;
 
 import java.time.Duration;
@@ -41,7 +42,7 @@ public final class LoadHarness {
         long expectedEvents = (long) deviceCount * eventsPerDevice;
 
         DeviceService deviceService = new DeviceService(new InMemoryDeviceRepository());
-        TelemetryStore store = new TelemetryStore();
+        TelemetryStore store = new InMemoryTelemetryStore();
         MessageBroker broker = new InMemoryBroker();
         AlertService alertService = new AlertService();
         IngestionService ingestion = new IngestionService(

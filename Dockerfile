@@ -5,7 +5,8 @@ COPY pom.xml .
 COPY src ./src
 RUN mvn -q -B package -DskipTests
 
-# Runtime stage: main code is JDK-only, so a plain JRE image suffices.
+# Runtime stage: the PostgreSQL/JDBC and Jedis dependencies are pure Java,
+# so a plain JRE image suffices.
 FROM eclipse-temurin:21-jre
 WORKDIR /app
 COPY --from=build /app/target/device-fleet-platform-1.0.0.jar app.jar

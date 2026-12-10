@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * are instrumented with hit/miss counters (the same signals a Redis INFO
  * stats scrape would give). Single-node, in-memory implementation.
  */
-public final class TtlCache<K, V> {
+public final class TtlCache<K, V> implements Cache<K, V> {
 
     private record Entry<V>(V value, Instant expiresAt) {}
 
