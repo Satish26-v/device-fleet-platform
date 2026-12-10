@@ -6,6 +6,7 @@ import com.satish.fleet.maintenance.AlertService;
 import com.satish.fleet.maintenance.DegradationDetector;
 import com.satish.fleet.registry.DeviceService;
 import com.satish.fleet.registry.InMemoryDeviceRepository;
+import com.satish.fleet.rollout.RolloutEngine;
 import com.satish.fleet.telemetry.InMemoryBroker;
 import com.satish.fleet.telemetry.IngestionService;
 import com.satish.fleet.telemetry.TelemetryStore;
@@ -36,7 +37,9 @@ class HttpIntegrationTest {
         IngestionService ingestion = new IngestionService(
                 new InMemoryBroker(), store, new DegradationDetector(), alertService);
         BillingService billingService = new BillingService(deviceService);
-        server = new FleetHttpServer(0, deviceService, store, ingestion, alertService, billingService, TOKEN);
+        RolloutEngine rolloutEngine = new RolloutEngine(new DegradationDetector());
+        server = new FleetHttpServer(0, deviceService, store, ingestion, alertService, billingService,
+                rolloutEngine, TOKEN);
         server.start();
         base = "http://localhost:" + server.port();
         client = HttpClient.newHttpClient();

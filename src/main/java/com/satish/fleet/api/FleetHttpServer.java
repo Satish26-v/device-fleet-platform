@@ -6,6 +6,8 @@ import com.satish.fleet.model.BillingEvent;
 import com.satish.fleet.model.Device;
 import com.satish.fleet.model.TelemetryEvent;
 import com.satish.fleet.registry.DeviceService;
+import com.satish.fleet.rollout.RolloutCampaign;
+import com.satish.fleet.rollout.RolloutEngine;
 import com.satish.fleet.telemetry.IngestionService;
 import com.satish.fleet.telemetry.TelemetryStore;
 import com.sun.net.httpserver.HttpExchange;
@@ -35,16 +37,19 @@ public final class FleetHttpServer {
     private final IngestionService ingestionService;
     private final AlertService alertService;
     private final BillingService billingService;
+    private final RolloutEngine rolloutEngine;
     private final String apiToken;
 
     public FleetHttpServer(int port, DeviceService deviceService, TelemetryStore telemetryStore,
                            IngestionService ingestionService, AlertService alertService,
-                           BillingService billingService, String apiToken) throws IOException {
+                           BillingService billingService, RolloutEngine rolloutEngine,
+                           String apiToken) throws IOException {
         this.deviceService = deviceService;
         this.telemetryStore = telemetryStore;
         this.ingestionService = ingestionService;
         this.alertService = alertService;
         this.billingService = billingService;
+        this.rolloutEngine = rolloutEngine;
         this.apiToken = apiToken;
         this.server = HttpServer.create(new InetSocketAddress(port), 0);
         server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
@@ -52,6 +57,7 @@ public final class FleetHttpServer {
         server.createContext("/v1/telemetry", this::handleTelemetry);
         server.createContext("/v1/alerts", this::handleAlerts);
         server.createContext("/v1/billing/events", this::handleBillingEvents);
+        server.createContext("/v1/campaigns", this::handleCampaigns);
         server.createContext("/health", ex -> respond(ex, 200, "{\"status\":\"UP\"}"));
         server.createContext("/metrics", this::handleMetrics);
     }
@@ -206,6 +212,81 @@ public final class FleetHttpServer {
         }
     }
 
+    // ---- /v1/campaigns ----
+
+    private void handleCampaigns(HttpExchange ex) throws IOException {
+        String rest = ex.getRequestURI().getPath().substring("/v1/campaigns".length());
+        String method = ex.getRequestMethod();
+        if (rest.isEmpty() || rest.equals("/")) {
+            switch (method) {
+                case "GET" -> {
+                    String body = rolloutEngine.campaignIds().stream()
+                            .map(id -> Json.campaignStatus(rolloutEngine.status(id)))
+                            .collect(Collectors.joining(",", "[", "]"));
+                    respond(ex, 200, body);
+                }
+                case "POST" -> {
+                    if (!authorized(ex)) return;
+                    Map<String, String> fields = Json.parseFlatObject(readBody(ex));
+                    String targetVersion = fields.get("targetVersion");
+                    if (targetVersion == null || targetVersion.isBlank()) {
+                        respond(ex, 400, Json.error("targetVersion is required"));
+                        return;
+                    }
+                    String campaignId = fields.getOrDefault("campaignId",
+                            "CMP-" + java.util.UUID.randomUUID().toString().substring(0, 8).toUpperCase());
+                    long firmwareSize = (long) parseDouble(fields.get("firmwareSizeBytes"), 24L * 1024 * 1024);
+                    List<Device> devices = deviceService.listDevices();
+                    List<String> ids = devices.stream().map(Device::deviceId).toList();
+                    Map<String, String> versions = devices.stream()
+                            .collect(Collectors.toMap(Device::deviceId, Device::firmwareVersion, (a, b) -> a));
+                    try {
+                        rolloutEngine.createCampaign(campaignId, targetVersion, ids, versions,
+                                RolloutEngine.DEFAULT_RINGS, firmwareSize, Instant.now());
+                        rolloutEngine.startCampaign(campaignId, Instant.now());
+                    } catch (IllegalArgumentException e) {
+                        respond(ex, 409, Json.error(e.getMessage()));
+                        return;
+                    }
+                    respond(ex, 201, Json.campaignStatus(rolloutEngine.status(campaignId)));
+                }
+                default -> respond(ex, 405, Json.error("method not allowed"));
+            }
+            return;
+        }
+        String[] parts = rest.substring(1).split("/");
+        String campaignId = parts[0];
+        Optional<RolloutCampaign> campaign = rolloutEngine.campaign(campaignId);
+        if (campaign.isEmpty()) {
+            respond(ex, 404, Json.error("campaign not found"));
+            return;
+        }
+        if (parts.length == 1) {
+            if (method.equals("GET")) {
+                respond(ex, 200, Json.campaignStatus(rolloutEngine.status(campaignId)));
+            } else {
+                respond(ex, 405, Json.error("method not allowed"));
+            }
+            return;
+        }
+        if (parts.length == 2 && method.equals("POST") && (parts[1].equals("pause") || parts[1].equals("resume"))) {
+            if (!authorized(ex)) return;
+            try {
+                if (parts[1].equals("pause")) {
+                    rolloutEngine.pauseCampaign(campaignId, Instant.now(), "paused by operator via API");
+                } else {
+                    rolloutEngine.resumeCampaign(campaignId, Instant.now());
+                }
+            } catch (IllegalStateException e) {
+                respond(ex, 409, Json.error(e.getMessage()));
+                return;
+            }
+            respond(ex, 200, Json.campaignStatus(rolloutEngine.status(campaignId)));
+            return;
+        }
+        respond(ex, 404, Json.error("not found"));
+    }
+
     // ---- /metrics (Prometheus text format) ----
 
     private void handleMetrics(HttpExchange ex) throws IOException {
@@ -227,7 +308,10 @@ public final class FleetHttpServer {
                 + "fleet_cache_misses_total " + deviceService.cache().misses() + "\n"
                 + "# HELP fleet_alerts_total Predictive-maintenance alerts raised\n"
                 + "# TYPE fleet_alerts_total counter\n"
-                + "fleet_alerts_total " + alertService.alertCount() + "\n";
+                + "fleet_alerts_total " + alertService.alertCount() + "\n"
+                + "# HELP fleet_rollout_campaigns OTA rollout campaigns known to the engine\n"
+                + "# TYPE fleet_rollout_campaigns gauge\n"
+                + "fleet_rollout_campaigns " + rolloutEngine.campaignIds().size() + "\n";
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().set("Content-Type", "text/plain; version=0.0.4");
         ex.sendResponseHeaders(200, bytes.length);

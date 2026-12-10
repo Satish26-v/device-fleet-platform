@@ -1,26 +1,105 @@
 # device-fleet-platform
 
-A device fleet telemetry & management platform in **Java 21**, modeled on the
-kind of platform work behind a 50,000+ device connected-device fleet:
-register devices, ingest their telemetry at scale, spot the ones that are
-about to fail, and track their subscription billing — behind a versioned
-REST API.
+**OTA firmware rollouts to 50,000 satellite terminals that are only
+intermittently reachable — with a health gate that stopped a bad build at
+1% of the fleet.**
 
-## The problem
+The terminals this platform manages are online in random windows, check
+in out of order, duplicate their check-ins when links flap, and drop
+offline mid-download. A firmware rollout across that fleet is a staged
+campaign — rings of 1% → 10% → 50% → 100% — where every device is driven
+through an update state machine by its own check-ins, downloads resume
+from checkpoints instead of restarting, and after each ring a **health
+gate** judges the new firmware on the updated cohort's own telemetry. In
+simulation, a build that silently degrades every terminal that installs
+it was caught after **100 post-update check-ins**, with **100 devices
+updated**, and rolled back automatically — **49,477 terminals were never
+offered the bad build**.
 
-A fleet of tens of thousands of devices reports health telemetry
-continuously. Three things have to hold at that scale:
+Built in **Java 21** around the rollout engine: a device registry with a
+TTL cache, idempotent telemetry ingestion, predictive-maintenance
+alerting, and subscription billing events, behind a versioned REST API.
 
-1. **Ingestion must be idempotent.** Devices retry sends after network
-   flaps; a retry must never become a second record.
-2. **Reads of device records are hot.** Telemetry, billing and support
-   tooling all read the same registry rows all day, so reads need a cache
-   in front of the store — with hit/miss visibility.
-3. **Failures should be predicted, not discovered.** A device whose error
-   rate is climbing while its signal quality falls is degrading; the
-   platform should open a remediation ticket *before* it goes dark.
+## The rollout engine
 
-## What it does
+- **Campaigns & rings** — a campaign targets a firmware version and
+  opens ring by ring (cumulative 1% / 10% / 50% / 100%). Devices are
+  assigned to rings by a stable hash percentile, so membership is
+  deterministic and evenly spread.
+- **Per-device state machine** — `PENDING → OFFERED → DOWNLOADING →
+  APPLYING → VERIFYING → UPDATED`, with `FAILED` (retry on a later
+  check-in, up to a bounded number of attempts) and `ROLLED_BACK`.
+  Illegal transitions are rejected: nothing reaches `UPDATED` without
+  downloading, applying and verifying first.
+- **Idempotent check-ins** — terminals retry after link drops, so every
+  check-in carries the device's monotonic sequence and is deduped on
+  `campaignId + deviceId + sequence`, the same pattern as telemetry
+  ingestion. A re-delivered check-in changes nothing, whatever payload
+  it carries.
+- **Resumable downloads** — the engine tracks each device's download
+  checkpoint, which only moves forward. A terminal that drops offline at
+  40% is offered a resume from 40% on its next check-in, not a restart.
+- **The health gate** — two rules over the cohort's post-update
+  telemetry, compared against the fleet's pre-update baseline (error
+  rate and signal quality, the same signals the degradation detector
+  watches):
+  - an *early aggregate rule*, checked continuously as samples land:
+    if the cohort's mean error rate breaches the baseline by more than
+    the margin after at least 100 post-update check-ins, the gate fires
+    immediately — mid-ring, not at the end of it;
+  - a *settled rule* once ≥90% of the ring has updated: the aggregate
+    must be within margin **and** no more than 25% of evaluated devices
+    may be individually degrading under the trend detector (a build that
+    breaks one hardware revision in five must not pass on the fleet
+    average).
+- **Auto-pause & rollback** — a failing gate pauses the campaign and
+  rolls the cohort back to its previous firmware version; devices still
+  in flight have their offers withdrawn. Every gate and operator
+  decision is written to a **decision log** with its metrics and reason.
+
+## Simulation results (real runs, this machine)
+
+`RolloutSimulation` drives 50,000 simulated terminals — randomized
+online windows, 25% mid-download link-drop rate, 3% duplicate check-ins,
+occasional apply/verify failures — through the real engine on a
+compressed-time event loop (1 tick = 1 simulated minute):
+
+```bash
+java -cp target/classes com.satish.fleet.rollout.RolloutSimulation
+```
+
+### Scenario A — healthy build, full fleet rollout
+
+| Metric | Result |
+|---|---|
+| Wall-clock | 3.79 s |
+| Check-ins processed | 1,091,805 (31,847 duplicates dropped) |
+| **Throughput** | **287,703 check-ins/sec** |
+| Simulated duration | 22.0 hours |
+| Ring 0 — 523 devices | gate passed after 4.4 simulated hours (cohort error 0.021 vs baseline 0.020) |
+| Ring 1 — 4,504 devices | gate passed after 4.7 simulated hours |
+| Ring 2 — 19,873 devices | gate passed after 4.7 simulated hours |
+| Ring 3 — 25,100 devices | gate passed after 4.7 simulated hours |
+| Final state | **49,750 UPDATED (99.5%)**, 37 FAILED, 213 in flight, 0 PENDING — campaign COMPLETED |
+
+(The run stops at 99.5% updated; the remaining terminals were mid-update
+or between retries, with none left unoffered.)
+
+### Scenario B — bad build, stopped at 1%
+
+The build silently degrades every terminal that installs it (error rate
+~0.02 → ~0.22, signal quality ~88 → ~58):
+
+| Metric | Result |
+|---|---|
+| Wall-clock | 0.27 s (40,532 check-ins processed, 148,417/sec) |
+| Gate fired | in ring 0 (1% = 523 devices), after **100 post-update check-ins** |
+| Devices updated before detection | **100** |
+| Devices rolled back | **124 restored to 4.2.1** (100 updated + 24 caught mid-verify) |
+| **Devices protected** | **49,477 — never offered the bad build** |
+| Decision log | `GATE_FAILED: early aggregate breach: cohort error rate 0.223 vs baseline 0.020 after 100 post-update check-ins` → `ROLLED_BACK` |
+
+## The supporting platform
 
 - **Device registry** — CRUD over device records (model, firmware, plan,
   status, region) behind a repository interface.
@@ -29,36 +108,39 @@ continuously. Three things have to hold at that scale:
 - **Telemetry ingestion** — a broker-based pipeline (publish/poll,
   batched) with **idempotent ingestion**: the dedupe key is
   `deviceId + timestamp + sequence`, so retried sends collapse.
-- **Telemetry store + queries** — per-device time series with time-range
-  queries.
-- **Predictive maintenance** — a degradation detector compares the halves
-  of a device's recent telemetry window (error-rate trend × signal-quality
-  trend) and raises alerts; each alert opens a **proactive remediation
-  ticket** (field check / firmware diagnostics), with a per-device
-  cooldown so a degrading device doesn't spam operations.
+- **Predictive maintenance** — a degradation detector compares the
+  halves of a device's recent telemetry window (error-rate trend ×
+  signal-quality trend) and raises alerts; each alert opens a
+  **proactive remediation ticket**, with a per-device cooldown so a
+  degrading device doesn't spam operations. The rollout health gate
+  reuses this detector per device.
 - **Billing events** — subscription/payment lifecycle as an append-only
   event stream (`SUBSCRIPTION_CREATED`, `PLAN_CHANGED`,
-  `PAYMENT_SUCCEEDED`, `PAYMENT_FAILED`); plan changes are applied to the
-  registry and emitted as events, REST-triggered.
+  `PAYMENT_SUCCEEDED`, `PAYMENT_FAILED`); plan changes are applied to
+  the registry and emitted as events, REST-triggered.
 - **REST API** — JDK `HttpServer`, `/v1/` versioned routes, bearer-token
   auth on writes, `/health`, and `/metrics` in Prometheus text format.
+  Rollout endpoints: `POST /v1/campaigns` (create + start a campaign
+  over the registered fleet), `GET /v1/campaigns/{id}` (status: per-ring
+  counts, state histogram, decision log), `POST /v1/campaigns/{id}/pause`
+  and `/resume`.
 
 ## Architecture
 
 ```
-            publish                 poll batches
- devices ───────────▶ MessageBroker ───────────▶ IngestionService ──▶ TelemetryStore
- (simulated)          (Kafka-style)               │ dedupe on            │ time-range
-                                                  │ deviceId+ts+seq      │ queries
-                                                  ▼                      │
-                                           DegradationDetector           │
-                                                  │                        │
-                                                  ▼                        │
-                                     AlertService ──▶ remediation tickets  │
-                                                                           │
- REST API (/v1) ──▶ DeviceService ──▶ TtlCache ──▶ DeviceRepository       │
-                     │                                                     │
-                     └────────────▶ BillingService ──▶ billing events ────┘
+            check-ins (idempotent,         publish                 poll batches
+            resumable)         devices ───────────▶ MessageBroker ───────────▶ IngestionService
+ terminals ───────────▶ RolloutEngine              (Kafka-style)               │ dedupe on
+ (intermittent)          │ rings, state machine,                             │ deviceId+ts+seq
+                         │ checkpoints                                       ▼
+                         ├─▶ HealthGate ──▶ DegradationDetector        TelemetryStore
+                         │      │ fail: auto-pause + rollback                │
+                         │      │ pass: promote next ring                    ▼
+                         │      └─▶ decision log (metrics + reason)    AlertService ──▶ remediation tickets
+                         │
+ REST API (/v1) ──▶ DeviceService ──▶ TtlCache ──▶ DeviceRepository
+                     │
+                     └────────────▶ BillingService ──▶ billing events
 ```
 
 **Honest framing:** the shipped implementations are in-memory
@@ -74,14 +156,18 @@ open-source PostgreSQL and Redis images for developing those adapters.
 
 No paid services, no API keys, no cloud dependencies, no commercial
 libraries. Main code is **JDK-only** (REST is `com.sun.net.httpserver`);
-the only dependency is **JUnit 5** (open source) for tests. The load
-harness and the full test suite run entirely locally.
+the only dependency is **JUnit 5** (open source) for tests. The
+simulation, the load harness and the test suite run entirely locally.
 
 ## Run it
 
 ```bash
 # tests
 mvn test
+
+# rollout simulation (both scenarios)
+mvn compile
+java -cp target/classes com.satish.fleet.rollout.RolloutSimulation
 
 # run the API (port 8080; writes need the bearer token)
 mvn package -DskipTests
@@ -91,10 +177,12 @@ curl http://localhost:8080/health
 curl -X POST http://localhost:8080/v1/devices \
   -H "Authorization: Bearer dev-token" \
   -d '{"deviceId":"dev-1","model":"gateway-x2","firmwareVersion":"4.2.1","plan":"STANDARD","region":"us-east"}'
-curl -X POST http://localhost:8080/v1/telemetry \
+curl -X POST http://localhost:8080/v1/campaigns \
   -H "Authorization: Bearer dev-token" \
-  -d '{"deviceId":"dev-1","sequence":0,"signalQuality":91.5,"errorRate":0.01,"temperatureC":41.0,"batteryPercent":77.0}'
-curl "http://localhost:8080/v1/telemetry?deviceId=dev-1"
+  -d '{"targetVersion":"5.0.0","firmwareSizeBytes":25165824}'
+curl http://localhost:8080/v1/campaigns
+curl -X POST http://localhost:8080/v1/campaigns/<campaignId>/pause \
+  -H "Authorization: Bearer dev-token"
 curl http://localhost:8080/metrics
 
 # or with Docker
@@ -103,9 +191,11 @@ docker compose up --build
 
 Endpoints: `GET/POST /v1/devices`, `GET/DELETE /v1/devices/{id}`,
 `GET/POST /v1/telemetry`, `GET /v1/alerts`, `GET/POST /v1/billing/events`,
+`POST /v1/campaigns`, `GET /v1/campaigns`, `GET /v1/campaigns/{id}`,
+`POST /v1/campaigns/{id}/pause`, `POST /v1/campaigns/{id}/resume`,
 `GET /health`, `GET /metrics`. Kubernetes manifests are in `k8s/`.
 
-## Load test
+## Telemetry load test
 
 `LoadHarness` registers 50,000 devices, then has 8 producer threads
 publish telemetry for all of them through the broker while 4 consumer
@@ -137,11 +227,28 @@ reflects).
 
 ## Design decisions & trade-offs
 
-- **Dedupe key = deviceId + timestamp + sequence.** Devices already
-  number their samples; reusing that as the idempotency key costs no
-  extra round-trip and makes retries free. The store keeps the key set
-  in memory here; the production shape is a unique constraint / TTL'd
-  key table.
+- **Check-in-driven protocol.** Intermittently-connected terminals
+  cannot hold sessions, so the rollout is a state machine advanced by
+  check-ins; the server never assumes reachability. Everything a
+  terminal needs (offer, resume offset, apply/verify orders) is in the
+  response to its own check-in.
+- **Two-tier health gate.** An aggregate-only gate would pass a build
+  that breaks a minority of devices; a per-device-only gate needs long
+  windows per device and fires late. The continuous aggregate rule
+  catches fleet-wide regressions after ~100 check-ins; the settled
+  per-device rule catches minority breakage before promotion.
+- **Ring assignment by mixed hash.** `String.hashCode` of sequential
+  terminal ids clusters under a modulo, so ids go through an avalanche
+  mixer before bucketing — deterministic across runs, evenly spread
+  (ring 0 came out at 523 of an expected ~500).
+- **Checkpoints only move forward.** A re-delivered progress report can
+  never rewind a download; combined with sequence dedupe, retries and
+  out-of-order delivery are free.
+- **Dedupe key = deviceId + timestamp + sequence** (telemetry) and
+  **campaignId + deviceId + sequence** (check-ins). Devices already
+  number their messages; reusing that as the idempotency key costs no
+  extra round-trip. The stores keep the key sets in memory here; the
+  production shape is a unique constraint / TTL'd key table.
 - **Trend comparison instead of thresholds.** A single bad sample is
   noise. Splitting the window and requiring *both* a rising error rate
   *and* falling signal quality cuts false positives; a sustained high
@@ -165,9 +272,11 @@ reflects).
 
 ## Tests
 
-`mvn test` — 23 tests: registry + cache behavior (hit/miss, TTL expiry,
-write invalidation), idempotent ingestion and broker pipeline,
-time-range queries, degradation detection and alert cooldowns, billing
-event emission, and an HTTP integration test that boots the real server
-and exercises auth, device lifecycle, telemetry dedupe, billing and
-`/metrics` end to end.
+`mvn test` — 36 tests: the rollout state machine (legal/illegal
+transitions), ring eligibility, idempotent duplicate check-ins,
+resumable downloads after a link drop, rejected out-of-order check-ins,
+apply-failure retries, the health gate passing a healthy cohort and
+firing on a degrading one with rollback to the previous version,
+operator pause/resume — plus registry + cache behavior, idempotent
+ingestion, degradation detection, billing events, and an HTTP
+integration test that boots the real server end to end.

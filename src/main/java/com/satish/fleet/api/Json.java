@@ -4,9 +4,13 @@ import com.satish.fleet.model.Alert;
 import com.satish.fleet.model.BillingEvent;
 import com.satish.fleet.model.Device;
 import com.satish.fleet.model.TelemetryEvent;
+import com.satish.fleet.rollout.RolloutCampaign;
+import com.satish.fleet.rollout.RolloutEngine;
+import com.satish.fleet.rollout.UpdateState;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * Minimal JSON support: serializers for the API's resource shapes and a
@@ -64,6 +68,50 @@ final class Json {
                 + ",\"toPlan\":" + str(e.toPlan())
                 + ",\"amountCents\":" + e.amountCents()
                 + ",\"occurredAt\":" + str(e.occurredAt().toString())
+                + "}";
+    }
+
+    static String campaignStatus(RolloutEngine.CampaignStatus s) {
+        String rings = s.rings().stream().map(r -> "{"
+                + "\"ring\":" + r.ring()
+                + ",\"cumulativeFraction\":" + r.cumulativeFraction()
+                + ",\"size\":" + r.size()
+                + ",\"updated\":" + r.updated()
+                + ",\"inFlight\":" + r.inFlight()
+                + ",\"failed\":" + r.failed()
+                + ",\"rolledBack\":" + r.rolledBack()
+                + "}").collect(Collectors.joining(",", "[", "]"));
+        String states = java.util.Arrays.stream(UpdateState.values())
+                .map(st -> "\"" + st.name() + "\":" + s.stateHistogram().getOrDefault(st, 0L))
+                .collect(Collectors.joining(",", "{", "}"));
+        String decisions = s.decisions().stream().map(Json::gateDecision)
+                .collect(Collectors.joining(",", "[", "]"));
+        return "{"
+                + "\"campaignId\":" + str(s.campaignId())
+                + ",\"targetVersion\":" + str(s.targetVersion())
+                + ",\"status\":" + str(s.status().name())
+                + ",\"currentRing\":" + s.currentRing()
+                + ",\"baselineErrorRate\":" + s.baselineErrorRate()
+                + ",\"totalCheckIns\":" + s.totalCheckIns()
+                + ",\"duplicateCheckIns\":" + s.duplicateCheckIns()
+                + ",\"rings\":" + rings
+                + ",\"states\":" + states
+                + ",\"decisions\":" + decisions
+                + "}";
+    }
+
+    static String gateDecision(RolloutCampaign.GateDecision d) {
+        return "{"
+                + "\"at\":" + str(d.at().toString())
+                + ",\"ring\":" + d.ring()
+                + ",\"verdict\":" + str(d.verdict().name())
+                + ",\"reason\":" + str(d.reason())
+                + ",\"cohortSize\":" + d.cohortSize()
+                + ",\"cohortUpdated\":" + d.cohortUpdated()
+                + ",\"baselineErrorRate\":" + d.baselineErrorRate()
+                + ",\"cohortErrorRate\":" + d.cohortErrorRate()
+                + ",\"degradedFraction\":" + d.degradedFraction()
+                + ",\"postUpdateSamples\":" + d.postUpdateSamples()
                 + "}";
     }
 

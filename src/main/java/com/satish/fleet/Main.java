@@ -6,6 +6,7 @@ import com.satish.fleet.maintenance.AlertService;
 import com.satish.fleet.maintenance.DegradationDetector;
 import com.satish.fleet.registry.DeviceService;
 import com.satish.fleet.registry.InMemoryDeviceRepository;
+import com.satish.fleet.rollout.RolloutEngine;
 import com.satish.fleet.telemetry.InMemoryBroker;
 import com.satish.fleet.telemetry.IngestionService;
 import com.satish.fleet.telemetry.MessageBroker;
@@ -33,6 +34,7 @@ public final class Main {
         IngestionService ingestionService = new IngestionService(
                 broker, telemetryStore, new DegradationDetector(), alertService);
         BillingService billingService = new BillingService(deviceService);
+        RolloutEngine rolloutEngine = new RolloutEngine(new DegradationDetector());
 
         Thread consumer = new Thread(() -> {
             while (!Thread.currentThread().isInterrupted()) {
@@ -43,7 +45,8 @@ public final class Main {
         consumer.start();
 
         FleetHttpServer server = new FleetHttpServer(
-                port, deviceService, telemetryStore, ingestionService, alertService, billingService, apiToken);
+                port, deviceService, telemetryStore, ingestionService, alertService, billingService,
+                rolloutEngine, apiToken);
         server.start();
         System.out.println("device-fleet-platform listening on port " + server.port());
         Thread.currentThread().join();

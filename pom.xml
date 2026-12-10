@@ -9,7 +9,7 @@
     <version>1.0.0</version>
     <packaging>jar</packaging>
     <name>device-fleet-platform</name>
-    <description>Device fleet telemetry and management platform: registry, TTL cache, idempotent telemetry ingestion, predictive-maintenance alerts, billing events, REST API.</description>
+    <description>Device fleet platform for intermittently-connected satellite terminals: staged OTA firmware rollout engine with a telemetry health gate, plus registry, TTL cache, idempotent telemetry ingestion, predictive-maintenance alerts, billing events, REST API.</description>
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
