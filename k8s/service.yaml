@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: device-fleet-platform
+  labels:
+    app: device-fleet-platform
+spec:
+  type: ClusterIP
+  selector:
+    app: device-fleet-platform
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
